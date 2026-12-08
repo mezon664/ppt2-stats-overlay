@@ -208,6 +208,31 @@ def ours_in_capture(cap):
     return bool(found)
 
 
+# A black frame mid-match clears the match and waits for the next GO!
+# (live_pipeline: the screen goes black between matches). A user's stream,
+# its PC short of memory: an error, the capture opened again, and its first
+# picture black — mid-match, the numbers went to 0 and the clock to
+# "0:00 スタート待ち" until the next match. Black frames this soon after the
+# capture opened or an error came are left out.
+UNSETTLED_S = 5.0
+UNSETTLED_BLACK_MEAN = 8.0   # (live_pipeline.BLACK_MEAN)
+
+
+def unsettled_black(frame, now, opened_t, last_error_t):
+    """A black frame right after the capture (re)opened or an error came."""
+    import numpy as np
+    if now - max(opened_t, last_error_t) >= UNSETTLED_S or not isinstance(frame, np.ndarray) or not frame.size:
+        return False
+    import cv2
+    try:
+        black = float(cv2.resize(frame, (64, 36), interpolation=cv2.INTER_AREA).mean()) < UNSETTLED_BLACK_MEAN
+    except Exception:
+        return False   # (the pipeline will say what's wrong with it)
+    if black:
+        log.info("black frame %.1fs after the capture opened / an error: left out", now - max(opened_t, last_error_t))
+    return black
+
+
 # a failing part is said on screen this long after its last failure
 FAILURE_SHOWN_S = 10.0
 
@@ -511,6 +536,9 @@ def capture_loop_live(fps_target=15, stop_event=None, capture_factory=None):
     consecutive_errors = 0
     last_error = None
     last_error_log_t = 0.0
+    # when the capture was last (re)opened / an error last came: black frames
+    # just after are left out (unsettled_black)
+    opened_t = last_error_t = -1e9
     away_since = None   # when the game left the match screen (see idle_period)
     while stop_event is None or not stop_event.is_set():
         loop_start = time.monotonic()
@@ -521,6 +549,7 @@ def capture_loop_live(fps_target=15, stop_event=None, capture_factory=None):
             if cap is None:
                 made_for = wanted() if capture_factory is None else None
                 cap = make_capture()
+                opened_t = time.monotonic()
             try:
                 frame, ok, reason, profile = cap.grab()
             except Exception as e:
@@ -529,6 +558,9 @@ def capture_loop_live(fps_target=15, stop_event=None, capture_factory=None):
             # (the extras below: one failing is logged and left out, the numbers go on)
             _guard("session", follow_session, cap)   # (also when the game is gone: the session ends)
             _guard("overlay window", follow_overlay, cap)
+            if ok and unsettled_black(frame, time.monotonic(), opened_t, last_error_t):
+                ok = False
+                reason = None   # (left out, the last status kept)
             if ok:
                 PIPELINE.rebuild_for_profile(profile)
                 PIPELINE.process_frame(frame, time.monotonic() - t0)
@@ -561,6 +593,7 @@ def capture_loop_live(fps_target=15, stop_event=None, capture_factory=None):
                 _guard("diagnostic", lambda: diag.write(frame if ok else None, diag.lines(CAPTURE_STATUS, PIPELINE, cap)))
         except Exception as e:
             consecutive_errors += 1
+            last_error_t = time.monotonic()
             # where it failed, on screen: a user's stream showed only
             # "認識処理でエラーが発生しました: error" and no log could be had
             where = error_place(e)

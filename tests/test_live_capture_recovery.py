@@ -106,3 +106,14 @@ def test_a_recognition_error_says_where_and_keeps_the_capture_open():
         assert msg.startswith("認識処理でエラーが発生しました: error (") and "test_live_capture_recovery.py:" in msg
     finally:
         data_server.PIPELINE, data_server.CAPTURE_STATUS = original_pipeline, original_status
+
+
+def test_a_black_frame_just_after_an_error_is_left_out():
+    """A user's stream (PC short of memory): after an error the capture's first
+    picture was black, and mid-match the numbers went to 0 ("0:00 スタート待ち")."""
+    import numpy as np
+    black, game = np.zeros((692, 1232, 3), np.uint8), np.full((692, 1232, 3), 90, np.uint8)
+    assert data_server.unsettled_black(black, 102.0, opened_t=0.0, last_error_t=100.0)
+    assert data_server.unsettled_black(black, 3.0, opened_t=0.0, last_error_t=-1e9)
+    assert not data_server.unsettled_black(game, 102.0, opened_t=0.0, last_error_t=100.0)
+    assert not data_server.unsettled_black(black, 200.0, opened_t=0.0, last_error_t=100.0)   # (a real black: counted)
