@@ -58,6 +58,8 @@ def _guard(name, fn, *args, default=None):
                             where=f"{os.path.basename(last.filename)}:{last.lineno}" if last else "?")
         if n == 1 or n % 300 == 0:
             log.exception("%s failed (%d times so far); the rest goes on", name, n)
+        from memory_report import log_if_memory_error
+        log_if_memory_error(sys.exc_info()[1])
         return default
 
 CLEAR_TYPE_LABEL_JA = {
@@ -421,7 +423,7 @@ class PlayerPipeline:
         before = len(self.tracker.attack_events)
         self.tracker.update(frame, t, clears=self._clears_lately(t), big_clears=self._big_clears_lately(t))
         new_events = self._keep_flash_backed_banners(self.tracker.attack_events[before:], t, streak_before)
-        self._emit_banner_events(new_events, t)
+        self._emit_banner_events(new_events, t, streak_before)
         self._resolve_pending_flashes(t)
 
     def flush(self):
@@ -434,12 +436,35 @@ class PlayerPipeline:
         return bool(self._held_banners) or any(1 <= pf["n_lines"] <= MAX_LINES_PER_EVENT
                                                for pf in self._pending_flashes)
 
-    def _emit_banner_events(self, new_events, t):
+    def _emit_banner_events(self, new_events, t, streak_before):
         """Banner-confirmed clears: each takes its own pending flash (so it
-        isn't also counted as a plain clear) and is emitted."""
-        for i in range(min(len(new_events), len(self._pending_flashes))):
-            if self._pending_flashes.pop(0).get("perfect_clear"):
-                new_events[i]["perfect_clear"] = True  # PC banner came before this clear's own banner
+        isn't also counted as a plain clear) and is emitted.
+
+        Its OWN flash (ev["flash_t"]), not the oldest one waiting: a plain
+        clear just before a T-SPIN was still waiting out its banner time, so
+        the T-SPIN took that one's flash and its own was then counted as a
+        plain clear as well, which ended the Back-to-Back (users: BtB missed
+        at times; 64 of 12000 T-SPINs in the logs). A plain clear still waiting
+        from before it counts first, so REN and BtB go in the order played."""
+        before = []
+        for ev in new_events:
+            f = ev.pop("flash_t", None)
+            own = next((pf for pf in self._pending_flashes if pf["flash_t"] == f), None)
+            if own is not None:
+                self._pending_flashes.remove(own)
+                if own.get("perfect_clear"):
+                    ev["perfect_clear"] = True  # PC banner came before this clear's own banner
+            if f is not None:
+                before += [pf for pf in self._pending_flashes if pf["flash_t"] < f and pf not in before]
+        if any(1 <= pf["n_lines"] <= MAX_LINES_PER_EVENT for pf in before):
+            later = [pf for pf in self._pending_flashes if pf not in before]
+            streak = self.tracker.streak
+            streak.consecutive_clears, streak.b2b_streak = streak_before
+            self._pending_flashes = before
+            self._resolve_pending_flashes(float("inf"))
+            self._apply_ready_breaks()   # (a piece placed between the two ends the REN)
+            self._pending_flashes = later
+            self._register_again(new_events)
         self._resolve_pending_flashes(t)
         for ev in new_events:
             # compute_attack takes b2b_streak (an int), not the already-resolved
@@ -563,9 +588,18 @@ class PlayerPipeline:
         # flash (oldest first — a burst of several real clears shouldn't let a
         # later banner steal an earlier flash's slot) so it isn't ALSO
         # resolved as a plain clear_N and double-counted.
-        self._emit_banner_events(new_events, t)
+        self._emit_banner_events(new_events, t, streak_before)
 
         self._apply_ready_breaks()
+
+    def _register_again(self, events):
+        """Puts banner events on the REN / BtB streak as it now stands."""
+        min_streak = self.table["back_to_back"]["min_consecutive_for_bonus"]
+        for ev in events:
+            ren, b2b = self.tracker.streak.register_clear(self.table, ev["clear_type"])
+            if ev["ren_source"] != "screen":
+                ev["ren_count"] = ren
+            ev["btb"] = is_b2b_eligible(self.table, ev["clear_type"]) and b2b >= min_streak
 
     def _keep_flash_backed_banners(self, new_events, t, streak_before):
         """Drops banner events with no matching clear flash just before them
@@ -580,7 +614,9 @@ class PlayerPipeline:
         accepted = []
         for ev in new_events:
             want = BANNER_LINES.get(ev["clear_type"])
-            match = next((i for i, (_, n, _p) in enumerate(self._banner_flash_times)
+            # the latest such flash: a T-SPIN's banner follows its own at once,
+            # and a plain clear of as many lines may have come just before
+            match = next((i for i, (_, n, _p) in reversed(list(enumerate(self._banner_flash_times)))
                           if want is None or n == want), None)
             growing = next((f for f, n, _p in self._banner_flash_times
                             if want is not None and n < want and t - f <= self.FLASH_GROW_S), None)
@@ -593,19 +629,15 @@ class PlayerPipeline:
                 log.info("[%s] t=%.2f %s banner ignored (no matching clear flash before it)",
                          self.side, t, ev["clear_type"])
                 continue
-            self._banner_flash_times.pop(match)
+            ev["flash_t"] = self._banner_flash_times[match][0]
+            del self._banner_flash_times[:match + 1]   # (older ones too: a fade's flicker finds none left)
             accepted.append(ev)
         if len(accepted) != len(new_events):
             # BannerTracker already applied every event to the REN/B2B streak;
             # rewind and replay only the ones that count.
             streak = self.tracker.streak
             streak.consecutive_clears, streak.b2b_streak = streak_before
-            min_streak = self.table["back_to_back"]["min_consecutive_for_bonus"]
-            for ev in accepted:
-                ren, b2b = streak.register_clear(self.table, ev["clear_type"])
-                if ev["ren_source"] != "screen":
-                    ev["ren_count"] = ren
-                ev["btb"] = is_b2b_eligible(self.table, ev["clear_type"]) and b2b >= min_streak
+            self._register_again(accepted)
         return accepted
 
     # how long a clear flash's lit rows may keep coming out (see process_frame)
@@ -616,16 +648,12 @@ class PlayerPipeline:
         their line count now count, on the streak from here; past their time,
         they're dropped as any banner without its flash."""
         out, keep = [], []
-        min_streak = self.table["back_to_back"]["min_consecutive_for_bonus"]
         for ev, until in self._held_banners:
             want = BANNER_LINES.get(ev["clear_type"])
             match = next((i for i, (_, n, p) in enumerate(self._banner_flash_times) if n < want == p), None)
             if match is not None:
-                self._banner_flash_times.pop(match)
-                ren, b2b = self.tracker.streak.register_clear(self.table, ev["clear_type"])
-                if ev["ren_source"] != "screen":
-                    ev["ren_count"] = ren
-                ev["btb"] = is_b2b_eligible(self.table, ev["clear_type"]) and b2b >= min_streak
+                ev["flash_t"] = self._banner_flash_times.pop(match)[0]
+                self._register_again([ev])
                 log.info("[%s] t=%.2f %s banner counted once its flash showed %d rows",
                          self.side, t, ev["clear_type"], want)
                 out.append(ev)

@@ -41,6 +41,7 @@ cv2.setNumThreads(1)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from live_pipeline import MatchPipeline, VideoReplaySource, _guard, LAST_FAILURE  # noqa: E402
+from memory_report import log_if_memory_error  # noqa: E402
 from config_store import load_settings, display_settings, CONFIG_PATH, PRACTICE_READY
 from i18n import capture_message_en
 from server_control import handle_control_message
@@ -607,6 +608,7 @@ def capture_loop_live(fps_target=15, stop_event=None, capture_factory=None):
             if error_key != last_error or now - last_error_log_t >= 30:
                 log.exception("live capture/recognition iteration failed; retrying")
                 last_error, last_error_log_t = error_key, now
+            log_if_memory_error(e)
             # The capture is opened again only when it was the one failing: a
             # camera takes a while to open (and sometimes won't), and the
             # numbers stayed stopped meanwhile, the error still on screen.

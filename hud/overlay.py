@@ -1409,6 +1409,7 @@ class ClockBlock(Band):
         self.u = 1.0
         self.clock_text, self.state_text, self.status_text = "0:00", "", ""
         self.hide_time = False   # a Puyo player in the match: no time (see puyo_in_match)
+        self.show_state = True   # the yellow line (display.show_match_state)
 
     def configure(self, style, u):
         self.style, self.u = style, u
@@ -1426,9 +1427,15 @@ class ClockBlock(Band):
             self._resize()
             self.update()
 
+    def set_show_state(self, show):
+        if show != self.show_state:
+            self.show_state = show
+            self._resize()
+            self.update()
+
     def _lines(self):
         lines = [] if self.hide_time else [(self.clock_text, 18, BOLD, WHITE, 20)]
-        if self.state_text:
+        if self.state_text and self.show_state:
             lines.append((self.state_text, 10, SEMI, STATE_RGB, 13))
         if self.status_text:
             lines.append((self.status_text, 10, SEMI, STATUS_RGB, 13))
@@ -2256,6 +2263,7 @@ class HudWindow(QtWidgets.QWidget):
     # (the HUD shows in screen captures, the parts kept off the game screen for it)
     reading_overlap = QtCore.pyqtSignal(bool, list)
     language_changed = QtCore.pyqtSignal(str)
+    capture_blocked = QtCore.pyqtSignal()   # the HUD hides the game from the captures and a new window didn't help
 
     def __init__(self, settings, preview=False):
         """preview=True: never shown, only drawn (the settings window's
@@ -2545,6 +2553,7 @@ class HudWindow(QtWidgets.QWidget):
             self.hide_from_capture()   # once more (the window may have been made again)
             if not self.capture_excluded:
                 self._place()
+        self._check_capture(now, bool(game_ok and below))
         age = now - self._recv_t
         reason = self._away_reason()
         st = self._last_state or {}
@@ -2570,6 +2579,57 @@ class HudWindow(QtWidgets.QWidget):
                 (ROOT_DIR / "logs" / "hud_status.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
             except OSError:
                 pass
+
+    def _check_capture(self, now, over_game):
+        """The HUD's window black in the captures, over the game
+        (capture_check.py): made again. Only where the game's window is read
+        from the screen under the HUD."""
+        check = getattr(self, "_capture_check", None)
+        if check is None:
+            from capture_check import CaptureCheck
+            check = self._capture_check = CaptureCheck(
+                self._grab_place, self._hide_a_moment, self._show_again, self.rebuild_window, _hud_note)
+        if not (over_game and self._follows and self._last_geom is not None and self.isVisible()
+                and self.reading_unsafe() is False and getattr(self, "_want_excluded", False)
+                and self.display.get("capture_source", "game") == "game" and not self.edit_mode):
+            check.reset()
+            return
+        if check.tick(now) == "failed" and check.failed == 1:
+            self.capture_blocked.emit()
+
+    def _grab_place(self):
+        """The game's place on the screen as a capture sees it, or None."""
+        if self._last_geom is None:
+            return None
+        import mss
+        import numpy as np
+        left, top, w, h, _ = self._last_geom
+        try:
+            with mss.mss() as grabber:
+                return np.array(grabber.grab({"left": left, "top": top, "width": w, "height": h}))[:, :, :3]
+        except Exception:
+            return None
+
+    def _hide_a_moment(self):
+        win32gui.ShowWindow(int(self.winId()), win32con.SW_HIDE)
+        time.sleep(0.15)   # (a few screen refreshes: the captures follow)
+
+    def _show_again(self):
+        win32gui.ShowWindow(int(self.winId()), win32con.SW_SHOWNA)   # (never takes the focus)
+
+    def rebuild_window(self):
+        """A new native window for the HUD, everything in it as it was."""
+        self.hide()
+        self.destroy()
+        self.create()
+        self.hide_from_capture()   # before it shows: not a frame of it in the captures
+        self.show()
+        self.apply_click_through(self.settings["hud"]["click_through"])
+        self.hide_from_capture()
+        self._last_geom = None
+        self._follow_game_window()
+        self.repaint()
+        time.sleep(0.15)
 
     def off_match_screen(self):
         """The server says the match screen isn't showing (home, menus)."""
@@ -2736,6 +2796,7 @@ class HudWindow(QtWidgets.QWidget):
             self.session.move(int((CLOCK_CENTER_X + d["session_offset_x"]) * s - self.session.width() / 2),
                               int((SESSION_TOP_Y + d["session_offset_y"]) * s))
         self.clock.set_hide_time(puyo_in_match(self._last_state) and not self.edit_mode)
+        self.clock.set_show_state(bool(d["show_match_state"]))
         self.clock.setVisible(d["show_clock"] and bool(self.clock._lines()))
         self.clock.adjustSize()
         clock_top = CLOCK_BOTTOM_Y * s - self.clock.height()   # default spot (the versus block uses it)
@@ -3335,6 +3396,11 @@ def log_errors():
     sys.excepthook = hook
 
 
+# set by "再起動" in the tray menu: launch.py starts the app again once this
+# one and its server have closed
+restart_wanted = False
+
+
 def main():
     from settings_window import SettingsWindow
 
@@ -3348,6 +3414,7 @@ def main():
     QtNetwork.QLocalServer.removeServer(INSTANCE_KEY)   # left over from a copy that didn't close cleanly
     instance = QtNetwork.QLocalServer(app)
     instance.listen(INSTANCE_KEY)
+    app.aboutToQuit.connect(instance.close)   # (a restart: the new copy mustn't find this one)
     app.setQuitOnLastWindowClosed(False)  # closing the settings window keeps the HUD
     win = HudWindow(settings)
     app.aboutToQuit.connect(win.ws_client.stop)
@@ -3415,6 +3482,12 @@ def main():
                          QtWidgets.QSystemTrayIcon.MessageIcon.Information, 8000)
     act_copy = menu.addAction("", copy_diagnostic)
     menu.addSeparator()
+
+    def restart():
+        global restart_wanted
+        restart_wanted = True
+        app.quit()
+    act_restart = menu.addAction("", restart)
     act_quit = menu.addAction("", app.quit)
     tray.setContextMenu(menu)
 
@@ -3440,12 +3513,22 @@ def main():
         act_logs.setText("Open the troubleshooting files…" if lang == "en" else "うまく認識しないとき：診断ファイルを開く…")
         act_copy.setText("Copy the last matches' diagnostic (to paste in a DM)" if lang == "en" else
                          "うまく認識しないとき：直近の試合の診断をコピー（DM に貼る用）")
+        act_restart.setText("Restart" if lang == "en" else "再起動")
         act_quit.setText("Quit" if lang == "en" else "終了")
     tray_language(win.display["language"])
     win.language_changed.connect(tray_language)
     tray.activated.connect(lambda reason: settings_win.open()
                            if reason == QtWidgets.QSystemTrayIcon.ActivationReason.DoubleClick else None)
     tray.show()
+
+    def capture_blocked():
+        ja = win.display["language"] != "en"
+        notice["kind"] = "blocked"
+        tray.showMessage("PPTetrics",
+                         "ゲーム画面を読み取れていません。このアイコンの右クリックメニューから「再起動」を押してください。" if ja else
+                         "The game screen can't be read. Right-click this icon and choose Restart.",
+                         QtWidgets.QSystemTrayIcon.MessageIcon.Warning, 10000)
+    win.capture_blocked.connect(capture_blocked)
     # A newer version (scripts/updater.py): said by a notification, which
     # doesn't take the focus; clicking it opens the settings on the update tab.
     def update_found(info):

@@ -280,8 +280,17 @@ def stop_server(handle):
         print(f"Server kill failed instance_id={handle['instance_id']}: {e}")
 
 
+def start_again():
+    """The tray menu's 再起動: a new copy, once this one's server has stopped."""
+    from updater import restart_command
+    print("Restarting")
+    flags = 0x08000000 | 0x00000200 if sys.platform == "win32" else 0   # no window, its own process group
+    subprocess.Popen(restart_command(), cwd=str(ROOT), creationflags=flags, close_fds=True)
+
+
 def main():
     handle = start_server()
+    overlay = None
     try:
         import overlay  # hud/overlay.py
         overlay.main()  # runs until "終了 / Quit" in the tray menu
@@ -292,6 +301,8 @@ def main():
             except Exception:
                 pass
             stop_server(handle)
+        if getattr(overlay, "restart_wanted", False):
+            start_again()
 
 
 if __name__ == "__main__":

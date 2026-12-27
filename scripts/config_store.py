@@ -117,6 +117,9 @@ DISPLAY_DEFAULTS = {
     # comes up, so the usual hiding is back after that.
     "force_show": False,
     "show_clock": True,          # match time, above the マッチポイント banner
+    # the yellow line under the match time (試合終了 / 試合中断中 / スタート待ち):
+    # off until switched on (user). The ⚠ lines (the game can't be read) always show.
+    "show_match_state": False,
     "show_event_log": False,     # recent clears / REN breaks above the stats
     "show_summary": True,        # both players' totals between the boards when a match ends
     # 今日の成績 (user's request): your results since the game was started,

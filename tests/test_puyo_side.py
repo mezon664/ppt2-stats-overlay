@@ -161,7 +161,7 @@ def test_no_match_time_against_a_puyo_player():
     settings["hud"]["follow_game"] = False
     overlay.WsClient.start = lambda self: None
     win = overlay.HudWindow(settings)
-    win.apply_display(overlay.display_settings({"display": {"show_clock": True}}), local=True)
+    win.apply_display(overlay.display_settings({"display": {"show_clock": True, "show_match_state": True}}), local=True)
     base = {"match_elapsed_s": 75.0, "frozen": False, "display": win.display, "match_screen": True,
             "capture": {"ok": True}}
     win.on_state({**base, "left": {"apm": {"apm": 50.0}}, "right": {"apm": {"apm": 40.0}}})

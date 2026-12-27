@@ -401,6 +401,8 @@ TEXT = {
     "ol.en": {"ja": "英語（英語名がなければ日本語）", "en": "English (Japanese where there's no English name)"},
     "os.seconds": {"ja": "{} 秒", "en": "{} s"},
     "show_clock": {"ja": "試合時間を表示", "en": "Show match time"},
+    "show_match_state": {"ja": "試合の状態も出す（試合終了・試合中断中・スタート待ち）",
+                         "en": "Also show the match's state (Match over, Paused, Waiting for start)"},
     "show_event_log": {"ja": "イベント履歴を表示（TETRIS / REN など）", "en": "Show event history (TETRIS, combos, ...)"},
     "event_log_count": {"ja": "件数", "en": "How many"},
     "count_suffix": {"ja": " 件", "en": ""},
@@ -1547,6 +1549,9 @@ class SettingsWindow(QtWidgets.QWidget):
 
         self.show_clock = ui.Switch()
         self.clock_card = ui.Card(self.show_clock)
+        self.show_match_state = QtWidgets.QCheckBox()   # the yellow line under the time
+        self.show_match_state.toggled.connect(self._changed)
+        self.clock_card.add(self.show_match_state)
 
         self.show_event_log = ui.Switch()
         self.events_card = ui.Card(self.show_event_log)
@@ -2685,6 +2690,7 @@ class SettingsWindow(QtWidgets.QWidget):
         self.session_card.setDescription(t("card.session_desc"))
         self.clock_card.setTitle(t("card.clock"))
         self.clock_card.setDescription(t("card.clock_desc"))
+        self.show_match_state.setText(t("show_match_state"))
         self.events_card.setTitle(t("card.events"))
         self.events_card.setDescription(t("card.events_desc"))
         self.event_log_count.setSuffix(t("count_suffix"))
@@ -3205,6 +3211,7 @@ class SettingsWindow(QtWidgets.QWidget):
             i = self.font_box.count() - 1
         self.font_box.setCurrentIndex(i)
         self.show_clock.setChecked(d["show_clock"])
+        self.show_match_state.setChecked(d["show_match_state"])
         self.always_show.setChecked(d["always_show"])
         self.hide_in_rated.setChecked(d["hide_in_rated"])
         self._enabled, self._force = d["enabled"], d["force_show"]
@@ -3299,6 +3306,7 @@ class SettingsWindow(QtWidgets.QWidget):
             "font_family": self.font_box.currentData() or "",
             "font_file": self._font_file,
             "show_clock": self.show_clock.isChecked(),
+            "show_match_state": self.show_match_state.isChecked(),
             "always_show": self.always_show.isChecked(),
             "hide_in_rated": self.hide_in_rated.isChecked(),
             "enabled": self._enabled,
@@ -3418,7 +3426,7 @@ class SettingsWindow(QtWidgets.QWidget):
             (self.player_box, ("player_color_left", "player_color_right")),
             (self.players_card, ("players", "always_show", "hide_in_rated")),
             (self.items_box, ("stat_items", "labels")),
-            (self.clock_card, ("show_clock",)),
+            (self.clock_card, ("show_clock", "show_match_state")),
             (self.session_card, ("show_session",)),
             (self.events_card, ("show_event_log", "event_log_count")),
             (self.summary_card, ("show_summary", "summary_items", "summary_set_average")),

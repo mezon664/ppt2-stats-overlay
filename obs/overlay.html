@@ -89,7 +89,7 @@ const DEFAULTS = { style: "gauge", always_show: false, force_show: false, enable
   show_on_hud: true, show_on_obs: true, show_summary: true, show_session: false, show_opener: true, opener_display: "board", background_opacity: 0.85,
   summary_set_average: false,
   stat_items: ["apm", "pps", "app"], labels: {}, player_color_left: "#3b8eea", player_color_right: "#e5484d",
-  parts: {}, show_clock: true, show_event_log: false, event_log_count: 3,
+  parts: {}, show_clock: true, show_match_state: false, show_event_log: false, event_log_count: 3,
   summary_items: ["opener", "apm", "pps", "app", "lines_sent", "pieces", "max_ren", "tetris", "tspin", "perfect_clear"] };
 
 // --- small helpers ---
@@ -828,7 +828,7 @@ function clockLines(c) {
                                           return [String(text), px, w, kind === "title" ? STATE_RGB : WHITE, lh]; });
   // no time against a Puyo player (hud/overlay.py puyo_in_match): it tells how far into margin time it is
   const lines = c.hideTime ? [] : [[c.clockText, 18, BOLD, WHITE, 20]];
-  if (c.stateText) lines.push([c.stateText, 10, SEMI, STATE_RGB, 13]);
+  if (c.stateText && c.showState) lines.push([c.stateText, 10, SEMI, STATE_RGB, 13]);
   if (c.statusText) lines.push([c.statusText, 10, SEMI, STATUS_RGB, 13]);
   return lines;
 }
@@ -1176,6 +1176,8 @@ function place() {
   }
   const hideTime = ["left", "right"].some((sd) => (st[sd] || {}).puyo);
   if (hideTime !== !!clock.hideTime) { clock.hideTime = hideTime; clockResize(clock); }
+  const showState = !!d.show_match_state;   // the yellow line: 試合終了 / 試合中断中 / スタート待ち
+  if (showState !== !!clock.showState) { clock.showState = showState; clockResize(clock); }
   const lang = d.language === "en" ? "en" : "ja";
   session.rows = (((st.session || {}).lines || {})[lang]) || [];
   clockResize(session);
