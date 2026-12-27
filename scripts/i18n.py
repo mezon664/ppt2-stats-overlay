@@ -28,6 +28,7 @@ _CAPTURE_EN = (
     ("ウインドウサイズを取得できません", "Can't get the game window size"),
     ("ウインドウのアスペクト比が未対応です", "Unsupported window shape (use a 16:9 window)"),
     ("ウインドウサイズが対応範囲外です", "The game window is too small or too large"),
+    ("画面の読み取りが止まっています", "Reading the screen has stopped (it will be started again by itself)"),
     ("キャプチャに失敗しました", "Screen capture failed"),
     ("カメラを開けません", "Can't open the camera (is another app using it?)"),
     ("カメラの映像が届いていません", "No picture from the camera (is OBS's virtual camera started?)"),

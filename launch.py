@@ -54,9 +54,10 @@ from startup_error import show_startup_error  # noqa: E402  (stdlib only: works 
 
 
 try:
-    from config_store import load_settings  # noqa: E402
+    from config_store import load_settings, repair_settings  # noqa: E402
     import psutil  # noqa: E402
     from server_control import identify, identify_legacy, request_shutdown, server_pid_is_ours  # noqa: E402
+    from server_keeper import ServerKeeper  # noqa: E402
 except Exception as e:      # (the PC's own Python without the app's libraries, mostly)
     show_startup_error(e)
     raise SystemExit(1)
@@ -74,6 +75,9 @@ def server_already_running(host, port):
         return None
 
 
+LOCK_STALE_S = 60.0   # (a start takes at most 15 s)
+
+
 def _acquire_start_lock(path, host, control_port, timeout=15):
     """Serialize launcher startup; never remove a lock owned by a live process."""
     deadline = time.monotonic() + timeout
@@ -89,27 +93,48 @@ def _acquire_start_lock(path, host, control_port, timeout=15):
             return lock_id
         except FileExistsError:
             try:
-                existing = json.loads(path.read_text(encoding="utf-8"))
-                owner_pid = int(existing["pid"])
-                owner_alive = psutil.pid_exists(owner_pid)
-            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
-                owner_alive = True  # ambiguous lock: fail safe and wait, never delete it
-                existing = {}
-            if not owner_alive:
-                # Only reclaim a well-formed lock whose recorded owner is gone.
+                text = path.read_text(encoding="utf-8")
+            except (OSError, ValueError):
+                text = None
+            try:
+                existing = json.loads(text)
+                existing = existing if isinstance(existing, dict) else {}
+            except (TypeError, ValueError):
+                existing = {}   # (being written just now, or broken: only its age tells)
+            if _stale_lock(path, existing):
                 try:
-                    current = json.loads(path.read_text(encoding="utf-8"))
-                    if current.get("lock_id") == existing.get("lock_id"):
+                    if text is None or path.read_text(encoding="utf-8") == text:   # (still the same one)
                         path.unlink()
-                except (OSError, ValueError, json.JSONDecodeError):
+                        continue
+                except (OSError, ValueError):
                     pass
-                continue
             server = server_already_running(host, control_port - 1)
             if server:
                 return None
             if time.monotonic() >= deadline:
                 raise TimeoutError("another PPTetrics launch is still starting (or its lock is ambiguous)")
             time.sleep(0.1)
+
+
+def _stale_lock(path, existing):
+    """The lock was left by a start that never finished (the PC went off or
+    the app was killed just then): its process is gone, its number now
+    belongs to something started later, or the file is empty or broken and
+    old. Left as it was, the app wouldn't start again until it was deleted."""
+    try:
+        age = time.time() - path.stat().st_mtime
+    except OSError:
+        return False
+    try:
+        owner, created = int(existing["pid"]), float(existing.get("created") or 0)
+    except (KeyError, TypeError, ValueError):
+        return age > LOCK_STALE_S
+    try:
+        return psutil.Process(owner).create_time() > created + 1.0
+    except psutil.NoSuchProcess:
+        return True
+    except psutil.Error:
+        return age > LOCK_STALE_S
 
 
 def _release_start_lock(path, lock_id):
@@ -146,6 +171,32 @@ def _owned_child(handle):
         return False, f"process ownership could not be verified: {e}"
 
 
+def _port_user(port):
+    """The program listening on port ("name.exe", "?" if it can't be told), or None."""
+    try:
+        pid = next((c.pid for c in psutil.net_connections(kind="tcp")
+                    if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port), None)
+        if pid is None:
+            return None
+    except (psutil.Error, OSError):
+        return None
+    try:
+        return psutil.Process(pid).name()
+    except psutil.Error:
+        return "?"
+
+
+def _busy_ports(port):
+    """What to say when another program has the server's ports, or None."""
+    for p in (port, port + 1):
+        name = _port_user(p)
+        if name:
+            return (f"ポート {p} を別のプログラム（{name}）が使っているため、開始できませんでした。"
+                    f"そのプログラムを終了するか、PC を再起動してから、もう一度お試しください。\n"
+                    f"Port {p} is in use by another program ({name}). Close it or restart the PC, then try again.")
+    return None
+
+
 def start_server():
     settings = load_settings()
     host, port = settings["server"]["host"], settings["server"]["port"]
@@ -153,6 +204,13 @@ def start_server():
         raise ValueError(f"server port must be between 1 and 65534 for the control channel: {port!r}")
     control_host, control_port = "127.0.0.1", port + 1
     existing = server_already_running(host, port)
+    if not existing and _port_user(port):
+        # someone's there but didn't answer in time: a PC short of memory or
+        # very busy (a user's start failed 14 times in a row like this)
+        try:
+            existing = identify(control_host, control_port, timeout=5.0)
+        except (OSError, ValueError, TypeError):
+            existing = None
     if existing:
         print(f"Attached to identified PPTetrics server instance_id={existing['instance_id']} pid={existing.get('pid')}")
         return None
@@ -187,15 +245,14 @@ def start_server():
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                raise RuntimeError(f"data_server exited during startup (code {proc.returncode}); check logs/server.log")
+                raise RuntimeError(_busy_ports(port) or
+                                   f"data_server exited during startup (code {proc.returncode}); check logs/server.log")
             try:
                 identity = identify(control_host, control_port, timeout=0.3)
                 valid, reason = _owned_child(handle)
                 ours = server_pid_is_ours(identity.get("pid"), proc.pid)
                 if identity.get("instance_id") == instance_id and ours and valid:
                     print(f"Server ready instance_id={instance_id} pid={proc.pid}")
-                    handle["atexit_callback"] = lambda: stop_server(handle)
-                    atexit.register(handle["atexit_callback"])
                     return handle
                 if identity.get("instance_id") != instance_id or not ours:
                     raise RuntimeError("control port answered for a different server; refusing to attach")
@@ -288,19 +345,27 @@ def start_again():
     subprocess.Popen(restart_command(), cwd=str(ROOT), creationflags=flags, close_fds=True)
 
 
+def server_answers():
+    settings = load_settings()
+    try:
+        identify("127.0.0.1", settings["server"]["port"] + 1, timeout=2.0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def main():
-    handle = start_server()
+    repair_settings(print)
+    keeper = ServerKeeper(start_server, stop_server, server_answers)
+    keeper.begin()
+    atexit.register(keeper.end)
     overlay = None
     try:
         import overlay  # hud/overlay.py
         overlay.main()  # runs until "終了 / Quit" in the tray menu
     finally:
-        if handle:
-            try:
-                atexit.unregister(handle["atexit_callback"])
-            except Exception:
-                pass
-            stop_server(handle)
+        atexit.unregister(keeper.end)
+        keeper.end()
         if getattr(overlay, "restart_wanted", False):
             start_again()
 

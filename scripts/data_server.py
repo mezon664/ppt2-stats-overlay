@@ -133,7 +133,8 @@ def idle_period(reason, since, now, period):
     return period
 
 
-_RATING = {"reader": None, "failed": False}
+_RATING = {"reader": None, "failed": None}   # failed: when it last did
+RATING_RETRY_S = 60.0
 
 # 今日の成績 (scripts/session_stats.py): since the game process started, and
 # which side was you in the match under way
@@ -466,7 +467,7 @@ def read_rating(frame, cap=None):
     """Off the match screen, your online rating (パズルリーグ etc.) is read
     off the まちうけ / league menu screens and kept per league (scripts/rating.py,
     user: see how the rating moves). Never stops recognition."""
-    if _RATING["failed"]:
+    if _RATING["failed"] and time.monotonic() - _RATING["failed"] < RATING_RETRY_S:
         return
     gate = getattr(PIPELINE, "gameplay_gate", None)
     if getattr(gate, "last_reason", None) != "no_match_ui":
@@ -489,11 +490,60 @@ def read_rating(frame, cap=None):
             if rating.add(league, value):
                 log.info("rating read: %s %d", league, value)
     except Exception:
-        log.exception("reading the rating failed; not trying again this run")
-        _RATING["failed"] = True
+        log.exception("reading the rating failed; trying again in %d s", RATING_RETRY_S)
+        _RATING["failed"] = time.monotonic()
 
 
-def capture_loop_live(fps_target=15, stop_event=None, capture_factory=None):
+# The capture loop says it's alive each time round; watch_capture looks.
+CAPTURE_BEAT = {"n": 0}
+STUCK_SHOWN_S = 15     # no new round for this long: said on screen
+STUCK_END_S = 60       # this long: the server ends, and launch.py starts a new one
+STUCK_EXIT_CODE = 3
+STUCK_REASON = "画面の読み取りが止まっています (自動でやり直します)"
+
+
+def watch_capture(end=os._exit, wait=time.sleep, rounds=None):
+    """A read that never comes back (a camera or a capture board that hangs)
+    left the last status, "capturing", up for good with the numbers stopped.
+    Counted in looks of a second each, not by the clock: the PC sleeping
+    isn't the capture hanging."""
+    global CAPTURE_STATUS
+    seen, still = None, 0
+    while rounds is None or rounds > 0:
+        rounds = None if rounds is None else rounds - 1
+        wait(1.0)
+        n = CAPTURE_BEAT["n"]
+        seen, still = n, (still + 1 if n == seen else 0)
+        if still >= STUCK_SHOWN_S:
+            CAPTURE_STATUS = {"ok": False, "message": STUCK_REASON, "message_en": capture_message_en(STUCK_REASON)}
+        if still == STUCK_SHOWN_S:
+            log.error("the capture hasn't come back for %d s", still)
+        if still >= STUCK_END_S:
+            log.error("the capture hasn't come back for %d s; ending, to be started again", still)
+            logging.shutdown()
+            end(STUCK_EXIT_CODE)
+            return
+
+
+def capture_forever(**kw):
+    """capture_loop_live, started again if an error gets out of it (one while
+    another was being handled, with no memory left): its thread used to end
+    there, nothing in the log and the numbers stopped for good. The clock
+    goes on: the match's times are kept by it."""
+    t0 = time.monotonic()
+    while True:
+        try:
+            return capture_loop_live(t0=t0, **kw)
+        except Exception as e:
+            try:
+                log.exception("the capture loop ended with an error; starting it again")
+                log_if_memory_error(e)
+            except Exception:
+                pass
+            time.sleep(1.0)
+
+
+def capture_loop_live(fps_target=15, stop_event=None, capture_factory=None, t0=None):
     """Live game-window capture. See live_capture.py for the window-finding /
     minimized-window handling; kept separate so this module stays testable without
     a running game."""
@@ -533,7 +583,7 @@ def capture_loop_live(fps_target=15, stop_event=None, capture_factory=None):
     diag = Diagnostic()
     cap = None
     period = 1.0 / fps_target
-    t0 = time.monotonic()
+    t0 = time.monotonic() if t0 is None else t0
     consecutive_errors = 0
     last_error = None
     last_error_log_t = 0.0
@@ -543,6 +593,7 @@ def capture_loop_live(fps_target=15, stop_event=None, capture_factory=None):
     away_since = None   # when the game left the match screen (see idle_period)
     while stop_event is None or not stop_event.is_set():
         loop_start = time.monotonic()
+        CAPTURE_BEAT["n"] += 1
         try:
             if capture_factory is None and cap is not None and wanted() != made_for:
                 cap.close()   # (the settings changed where the game is read from)
@@ -663,7 +714,27 @@ def _debug_tspin_peak(side_pipeline, window_s=3.0):
     return best
 
 
+BROADCAST_RETRY_S = 1.0
+
+
 async def broadcaster():
+    """_broadcast, going on after an error: one (the state read as it changed,
+    no memory for a moment) used to end the whole server, with nothing in the
+    log, and the numbers stopped until the app was closed and started again."""
+    last, last_t = None, 0.0
+    while True:
+        try:
+            await _broadcast()
+        except Exception as e:      # (being cancelled isn't an Exception: it ends)
+            key, now = (type(e).__name__, str(e)), time.monotonic()
+            if key != last or now - last_t >= 30:
+                last, last_t = key, now
+                log.exception("sending the state failed; going on")
+            log_if_memory_error(e)
+        await asyncio.sleep(BROADCAST_RETRY_S)
+
+
+async def _broadcast():
     settings = load_settings()
     hz = settings.get("server", {}).get("broadcast_hz", 10)
     period = 1.0 / hz
@@ -744,16 +815,10 @@ async def broadcaster():
             log.exception("working out the set's averages failed")
             state["set"] = None
         payload = json.dumps(state, ensure_ascii=False)
-        dead = set()
-        # A copy: each send awaits, and a client disconnecting meanwhile is
-        # removed from CLIENTS by its handler, which crashed the whole server
-        # ("Set changed size during iteration") when iterating the set itself.
-        for ws in list(CLIENTS):
-            try:
-                await ws.send(payload)
-            except Exception:
-                dead.add(ws)
-        CLIENTS.difference_update(dead)
+        # To everyone at once, waiting for no one: with a send awaited for each,
+        # a page that had stopped reading (OBS busy or frozen) held up the
+        # overlay's numbers too. One that's gone is dropped by its handler.
+        websockets.broadcast(list(CLIENTS), payload)
         await asyncio.sleep(period)
 
 
@@ -887,7 +952,9 @@ def main():
             parser.error("--path is required for --source video")
         t = threading.Thread(target=capture_loop_video, args=(args.path, args.speed, args.realtime), daemon=True)
     else:
-        t = threading.Thread(target=capture_loop_live, daemon=True)
+        t = threading.Thread(target=capture_forever, name="pptetrics-capture", daemon=True)
+        if args.parent_pid:     # (launch.py is there to start it again)
+            threading.Thread(target=watch_capture, name="pptetrics-capture-watch", daemon=True).start()
     t.start()
 
     if args.parent_pid:
@@ -900,6 +967,9 @@ def main():
                                args.instance_id, args.control_token))
     except OSError:
         log.exception("server failed to bind ws://%s:%d", host, port)
+        raise
+    except Exception:       # (its output goes nowhere: without this, no trace of why it ended)
+        log.exception("the server ended with an error")
         raise
 
 

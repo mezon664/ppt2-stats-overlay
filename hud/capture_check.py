@@ -68,3 +68,42 @@ class CaptureCheck:
         self.failed += 1
         self.note(f"the HUD's window shows black in screen captures: made again, still black ({self.failed})")
         return "failed"
+
+
+DWM_SETTLE_S = 2.0   # after Windows' new compositor started, before the new window
+
+
+def dwm_pids():
+    """Windows' compositor (dwm.exe), one for each signed-in screen."""
+    import psutil
+    return {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "dwm.exe"}
+
+
+class CompositorWatch:
+    """Windows' compositor (dwm.exe) puts every window on the screen. When it
+    fails (a graphics driver's trouble) Windows starts another, and a window
+    drawn over a game may not come back, or come back black in captures — with
+    everything this app can ask about it still saying it shows. tick(now)
+    about once a second: True once, when the window should be made again."""
+
+    def __init__(self, find=dwm_pids, alive=None):
+        if alive is None:
+            import psutil
+            alive = psutil.pid_exists
+        self.find, self.alive = find, alive
+        self.pids = None
+        self.since = None      # a new one seen since then
+
+    def tick(self, now):
+        if self.pids is None:
+            self.pids = self.find()
+            return False
+        if self.pids and not all(self.alive(p) for p in self.pids):
+            self.pids = self.find()     # (looked up only then: it goes through every process)
+            self.since = now
+        if self.since is not None and self.pids and now - self.since >= DWM_SETTLE_S:
+            self.since = None
+            return True
+        if self.since is not None and not self.pids:
+            self.pids = self.find()
+        return False

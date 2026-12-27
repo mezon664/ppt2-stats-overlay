@@ -115,7 +115,7 @@ LINE_RGB = (255, 255, 255)   # the minimal design's lines (display.line_color; s
 # in both languages: "text" / "text_en").
 UI_TEXT = {
     "ja": {"frozen": "試合終了", "paused": "試合中断中", "waiting": "スタート待ち",
-           "capture_down": "認識不可",
+           "capture_down": "認識不可", "no_server": "認識が止まりました。再開しています...",
            "summary": "試合結果", "s_opener": "開幕", "s_apm": "APM", "s_pps": "PPS", "s_app": "APP",
            "s_vs": "VS SCORE", "s_lines": "送った段数",
            "set_title": "連戦 {n}試合の平均（{l}-{r}）", "set_avg": "平均 {v}", "s_pieces": "置いたミノ", "s_max_ren": "最大REN",
@@ -125,7 +125,7 @@ UI_TEXT = {
            "edit_hint_zones": "位置調整中：枠をドラッグで移動、ホイールで大きさ変更。赤い場所（T-SPIN のバナーなどを読む場所）に重なる表示は、ゲーム画面に出ません（赤い枠）",
            "opener_sample": "開幕テンプレ名"},
     "en": {"frozen": "Match over", "paused": "Paused", "waiting": "Waiting for start",
-           "capture_down": "Can't read the game",
+           "capture_down": "Can't read the game", "no_server": "The reading stopped. Starting it again...",
            "summary": "Match summary", "s_opener": "Opener", "s_apm": "APM", "s_pps": "PPS", "s_app": "APP",
            "s_vs": "VS SCORE", "s_lines": "Lines sent",
            "set_title": "Set average, {n} matches ({l}-{r})", "set_avg": "avg {v}", "s_pieces": "Pieces", "s_max_ren": "Max combo",
@@ -135,6 +135,9 @@ UI_TEXT = {
            "edit_hint_zones": "Adjusting: drag a box to move it, wheel to resize. A part over the red areas (where T-SPIN banners etc. are read) won't show on the game screen (red box)",
            "opener_sample": "Opener name"},
 }
+
+
+SILENT_S = 5.0   # no state from the server for this long: said on screen (it sends 10 a second)
 
 
 class WsClient(QtCore.QObject):
@@ -2553,8 +2556,10 @@ class HudWindow(QtWidgets.QWidget):
             self.hide_from_capture()   # once more (the window may have been made again)
             if not self.capture_excluded:
                 self._place()
+        self._check_compositor(now)
         self._check_capture(now, bool(game_ok and below))
         age = now - self._recv_t
+        self._say_silent(age)
         reason = self._away_reason()
         st = self._last_state or {}
         sig = (connected, age > 5, game_ok, below, game_rect == hud_rect, self.isVisible(), reason, bool(parts),
@@ -2579,6 +2584,32 @@ class HudWindow(QtWidgets.QWidget):
                 (ROOT_DIR / "logs" / "hud_status.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
             except OSError:
                 pass
+
+    def _check_compositor(self, now):
+        """Windows' compositor failed and started again: a new window for the HUD."""
+        watch = getattr(self, "_compositor", None)
+        if watch is None:
+            from capture_check import CompositorWatch
+            watch = self._compositor = CompositorWatch()
+        if watch.tick(now) and self.isVisible():
+            self.rebuild_window()
+            _hud_note("Windows' compositor (dwm.exe) was started again: the HUD's window made again")
+
+    def _say_silent(self, age):
+        """Nothing from the server for SILENT_S: said under the clock, the
+        numbers dimmed (they just stood still: users couldn't tell the reading
+        had stopped). The next state puts everything back."""
+        if age < SILENT_S or self._last_state is None or self.preview:
+            return
+        self._last_raw_state = None     # (the next one is drawn even if it's the same as the last)
+        ui = UI_TEXT[self.display["language"]]
+        if self.clock.status_text == f"⚠ {ui['no_server']}":
+            return
+        self.clock.set_texts(self.clock.clock_text, "", f"⚠ {ui['no_server']}")
+        for band in (*self.stats.values(), *self.events.values(), self.versus, self.clock):
+            band.dim = True
+            band.update()
+        self._place()
 
     def _check_capture(self, now, over_game):
         """The HUD's window black in the captures, over the game
@@ -2619,13 +2650,16 @@ class HudWindow(QtWidgets.QWidget):
 
     def rebuild_window(self):
         """A new native window for the HUD, everything in it as it was."""
+        excluded = getattr(self, "_want_excluded", False)
         self.hide()
         self.destroy()
         self.create()
-        self.hide_from_capture()   # before it shows: not a frame of it in the captures
+        if excluded:
+            self.hide_from_capture()   # before it shows: not a frame of it in the captures
         self.show()
         self.apply_click_through(self.settings["hud"]["click_through"])
-        self.hide_from_capture()
+        if excluded:
+            self.hide_from_capture()
         self._last_geom = None
         self._follow_game_window()
         self.repaint()

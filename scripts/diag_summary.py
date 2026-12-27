@@ -203,6 +203,44 @@ def _read_lines(paths, budget=3_000_000):
     return "".join(reversed(chunks)).splitlines()
 
 
+_HUD = re.compile(r"^\d{4}-(\d\d)-(\d\d) (\d\d:\d\d:\d\d) (.*)$")
+_HUD_SEEN = re.compile(r"match_screen=(\w+).*?capture_ok=(\w+).*?hidden because: (.*?) \| parts shown: (.*?)(?: \||$)")
+MAX_GONE = 8
+
+
+def hud_lines(log_dir):
+    """What the overlay over the game did ("it vanished" reports): the last
+    times it went from shown to nothing shown, and why; its window made again;
+    drawing errors; the server ending by itself."""
+    log_dir = Path(log_dir)
+    gone, shown, made, errors = [], None, [], 0
+    for raw in _read_lines([log_dir / "hud.log.1", log_dir / "hud.log"], 1_000_000):
+        m = _HUD.match(raw)
+        if not m:
+            continue
+        when, msg = f"{m.group(1)}/{m.group(2)} {m.group(3)}", m.group(4)
+        if msg.startswith("Traceback"):
+            errors += 1
+        elif "made again" in msg:
+            made.append(when)
+        s = _HUD_SEEN.search(msg)
+        if not s:
+            continue
+        now_shown = s.group(4).strip() != "none"
+        if shown and not now_shown:
+            why = s.group(3) if s.group(3) != "-" else "?"
+            gone.append(f"{when} {why} (match_screen={s.group(1)} capture_ok={s.group(2)})")
+        shown = now_shown
+    ended = [l[5:19].replace("-", "/", 1) for l in _read_lines([log_dir / "launch.log"], 300_000)
+             if "The server ended by itself" in l]
+    out = [f"overlay: drawing errors {errors} | window made again {len(made)}"
+           + (f" (last {made[-1]})" if made else "")
+           + f" | server ended by itself {len(ended)}" + (f" (last {ended[-1]})" if ended else "")]
+    if gone:
+        out.append("went away: " + "; ".join(reversed(gone[-MAX_GONE:])))
+    return out
+
+
 def summary(log_dir, version="", count=MAX_MATCHES):
     log_dir = Path(log_dir)
     found = [m for m in matches(_read_lines(log_files(log_dir))) if not m.empty()]
@@ -213,6 +251,10 @@ def summary(log_dir, version="", count=MAX_MATCHES):
     except OSError:
         pass
     head = f"PPTetrics {version} diagnostic" + (f"\nstatus: {status}" if status else "")
+    try:
+        head += "\n" + "\n".join(hud_lines(log_dir))
+    except Exception as e:      # (the matches are said all the same)
+        head += f"\noverlay: {type(e).__name__}"
     if not found:
         return head + "\n(no matches in the log yet)"
     body = []

@@ -2337,7 +2337,7 @@ let lastMessage = null;
 function connect() {
   const ws = new WebSocket("ws://127.0.0.1:8765");
   ws.onopen = () => { connected = everConnected = true; lastMessage = null; render(lastState); };
-  ws.onclose = () => { connected = false; render(lastState); setTimeout(connect, 2000); };
+  ws.onclose = () => { connected = false; setTimeout(connect, 2000); render(lastState); };   // (first the retry: nothing may stop it)
   ws.onerror = () => { ws.close(); };
   ws.onmessage = (event) => {
     if (event.data === lastMessage) return;   // nothing changed (menus, the result screen): nothing to redraw

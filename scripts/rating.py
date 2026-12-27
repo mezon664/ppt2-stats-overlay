@@ -34,6 +34,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import safe_file
 from image_io import read_image
 
 log = logging.getLogger("rating")
@@ -348,13 +349,17 @@ def covered(hwnd, origin, client_size, frame_size, box):
 
 
 # --- the history ---
-def load(path=None, league=None):
-    """Every kept rating ({"t", "league", "rating"}, oldest first), or one league's."""
+def load(path=None, league=None, strict=False):
+    """Every kept rating ({"t", "league", "rating"}, oldest first), or one league's.
+    strict: a file that's there but can't be opened raises, instead of reading as empty
+    (add would then write over every kept one)."""
     try:
-        data = json.loads(Path(path or HISTORY_PATH).read_text(encoding="utf-8"))
+        data = json.loads(safe_file.read_text(Path(path or HISTORY_PATH)))
         points = [p for p in data.get("ratings", []) if isinstance(p, dict) and isinstance(p.get("rating"), int)
                   and p.get("league") in LEAGUES]
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError) as e:
+        if strict and isinstance(e, OSError) and not isinstance(e, FileNotFoundError):
+            raise
         return []
     return points if league is None else [p for p in points if p["league"] == league]
 
@@ -362,7 +367,7 @@ def load(path=None, league=None):
 def add(league, value, path=None, now=None):
     """Keeps a newly read rating (not again when it's that league's last one)."""
     path = Path(path or HISTORY_PATH)
-    points = load(path)
+    points = load(path, strict=True)
     mine = [p for p in points if p["league"] == league]
     if mine and mine[-1]["rating"] == value:
         return False
@@ -374,7 +379,7 @@ def add(league, value, path=None, now=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps({"ratings": kept}, indent=0), encoding="utf-8")
-    tmp.replace(path)
+    safe_file.replace(tmp, path)
     return True
 
 

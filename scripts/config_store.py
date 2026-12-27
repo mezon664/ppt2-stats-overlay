@@ -10,6 +10,8 @@ import json
 import re
 from pathlib import Path
 
+import safe_file
+
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "overlay_settings.json"
 
 # Display options. Offsets are in the game's reference pixels (1232x692
@@ -485,12 +487,37 @@ def part_value(display, part, key):
     return display["parts"].get(part, {}).get(key, display[key])
 
 
+def repair_settings(note=print):
+    """At the start: a settings file that can't be read (the PC went off while
+    it was written, a slip when edited by hand) kept the app from starting at
+    all. It's put aside as .broken.json and the defaults are used."""
+    try:
+        text = safe_file.read_text(CONFIG_PATH)
+    except (OSError, UnicodeDecodeError) as e:
+        if not isinstance(e, UnicodeDecodeError):
+            return False
+        text = ""
+    try:
+        if isinstance(json.loads(text), dict):
+            return False
+    except ValueError:
+        pass
+    broken = CONFIG_PATH.with_suffix(".broken.json")
+    try:
+        safe_file.replace(CONFIG_PATH, broken)
+    except OSError as e:
+        note(f"The settings can't be read, nor put aside: {e}")
+        return False
+    note(f"The settings couldn't be read: put aside as {broken.name}, the defaults are used")
+    return True
+
+
 def save_settings(settings):
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = CONFIG_PATH.with_suffix(".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(settings, f, ensure_ascii=False, indent=2)
-    tmp.replace(CONFIG_PATH)  # never leave a half-written file for the server to read
+    safe_file.replace(tmp, CONFIG_PATH)  # never leave a half-written file for the server to read
 
 
 def _merge(defaults, saved):

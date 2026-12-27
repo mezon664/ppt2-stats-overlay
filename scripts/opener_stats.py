@@ -11,6 +11,8 @@ import json
 import time
 from pathlib import Path
 
+import safe_file
+
 HISTORY_PATH = Path(__file__).resolve().parent.parent / "config" / "opener_history.json"
 KEEP = 500          # matches kept (the most the settings window counts over; user: up to 500)
 LAST_N_CHOICES = (10, 20, 50, 100, 200, 500)   # the settings window's "last N" buttons
@@ -59,11 +61,15 @@ def match_numbers(data):
     return {k: v for k, v in out.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
 
 
-def load(path=None):
+def load(path=None, strict=False):
+    """strict: a file that's there but can't be opened raises, instead of reading as
+    empty (add would then write over every kept match)."""
     try:
-        data = json.loads(Path(path or HISTORY_PATH).read_text(encoding="utf-8"))
+        data = json.loads(safe_file.read_text(Path(path or HISTORY_PATH)))
         return [m for m in data.get("matches", []) if isinstance(m, dict)]
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError) as e:
+        if strict and isinstance(e, OSError) and not isinstance(e, FileNotFoundError):
+            raise
         return []
 
 
@@ -72,12 +78,12 @@ def save(matches, path=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps({"matches": matches[-KEEP:]}, ensure_ascii=False, indent=0), encoding="utf-8")
-    tmp.replace(path)
+    safe_file.replace(tmp, path)
 
 
 def add(record, path=None):
     """Keeps a finished match. The same match twice (the same start) is kept once."""
-    matches = load(path)
+    matches = load(path, strict=True)
     if matches and record.get("match_start_t") is not None and \
             matches[-1].get("match_start_t") == record["match_start_t"] and \
             abs(matches[-1].get("t", 0) - record["t"]) < 600:

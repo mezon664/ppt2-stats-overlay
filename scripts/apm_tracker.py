@@ -64,7 +64,9 @@ class APMWindowTracker:
             self.events.popleft()
 
     def window_sum(self, now, window_s):
-        return sum(lines for t, lines in self.events if now - t <= window_s)
+        # (a copy, made in one step: the server reads this while the capture
+        # thread counts, and "deque mutated during iteration" ended the server)
+        return sum(lines for t, lines in tuple(self.events) if now - t <= window_s)
 
     def window_apm(self, now, window_s):
         """Lines in the trailing window_s, normalized to a per-60s ("per minute") rate."""

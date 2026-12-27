@@ -373,6 +373,7 @@ class GameWindowCapture:
 CAMERA_W, CAMERA_H = 1920, 1080   # asked for (a camera gives what it has)
 CAMERA_STALE_S = 2.0               # no new picture for this long: say so
 CAMERA_MAX = 10                    # camera numbers 0..9 (settings)
+CAMERA_REOPEN_S = 10.0             # nothing for this long: closed and opened again
 CAMERA_RETRY_S = 2.0               # a camera that wouldn't open is tried again this often
 CAMERA_OPEN_REASON = "カメラを開けません"        # (+ its number)
 CAMERA_STALE_REASON = "カメラの映像が届いていません (OBS の仮想カメラを開始していますか？)"
@@ -444,10 +445,14 @@ class CameraCapture:
         return True
 
     def _run(self):
-        while not self._stop.is_set():
-            ok, frame = self._dev.read()
+        dev, stop = self._dev, self._stop   # (its own: a camera opened again has others)
+        while not stop.is_set():
+            try:
+                ok, frame = dev.read()
+            except Exception:       # (no memory for the picture: the thread ended here, and the camera with it)
+                ok, frame = False, None
             if not ok or frame is None:
-                if self._stop.wait(0.05):
+                if stop.wait(0.05):
                     break
                 continue
             with self._lock:
@@ -467,7 +472,25 @@ class CameraCapture:
                 pass
         self._dev = None
 
+    def _reopen_if_silent(self):
+        """No picture for CAMERA_REOPEN_S (unplugged and back, its app started
+        again): closed, and opened again at the next grab."""
+        import threading
+        last = max(self._opened_t, self._latest_t or 0.0)
+        if self._dev is None or time.monotonic() - last < CAMERA_REOPEN_S:
+            return
+        if self._thread is not None and self._thread.is_alive():
+            self._stop.set()
+            self._thread.join(timeout=1.0)
+            if self._thread.is_alive():     # (stuck in a read: opening it beside that one wouldn't work)
+                return
+        self.close()
+        self._stop, self._thread = threading.Event(), None
+        self._latest = self._latest_t = None
+        self._failed_t = time.monotonic()   # (a moment for the device before it's opened)
+
     def grab(self):
+        self._reopen_if_silent()
         if self._dev is None:
             # (tried again now and then, not every frame: opening a device takes a while)
             if time.monotonic() - self._failed_t < CAMERA_RETRY_S or not self._start():
